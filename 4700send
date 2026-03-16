@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+import math
+import argparse
+import select
+import socket
+import sys
+import time
+
+from commhelper import TYPE_ACK, TYPE_DATA, TYPE_FIN, MAX_PAYLOAD, decode_packet, encode_packet
+
+# starting congestion window
+INITIAL_CWND = 4.0
+MIN_CWND = 1.0
+MAX_CWND = 128.0
+
+# retransmt timeout pararms
+INITIAL_RTO = 1.0
+MIN_RTO = 0.2
+MAX_RTO = 3.0
+
+# advertised receive window
+RECV_WINDOW = 64
+
+# marks the last data chunk
+FLAG_EOF = 1
+
+
+class Sender:
+    def __init__(self, host: str, port: int):
+        self.host = host
+        self.port = port
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('0.0.0.0', 0))
+        self.sock.setblocking(False)
+
+        self.chunks = []
+        self.fin_seq = 0
+
+        # info about sent packets
+        self.sent = {}
+        self.acked = set()
+
+        # base = first unacked seq
+        # next_seq = next new seq to send
+        self.base = 0
+        self.next_seq = 0
+
+        # congestion control + timeout state
+        self.cwnd = INITIAL_CWND
+        self.ssthresh = 32.0
+        self.rto = INITIAL_RTO
+        self.srtt = None
+        self.rttvar = None
+
+        self.dup_ack_count = 0
+        self.last_ack_value = 0
+        self.last_ack_packet = None
+        self.peer_wnd = RECV_WINDOW
+
+        self.fin_sent = False
+        self.fin_acked = False
+        self.fin_last_sent = 0.0
+        self.fin_retransmits = 0
+
+    def log(self, msg: str):
+        # debug stuff goes to stderr
+        sys.stderr.write(msg + '\n')
+        sys.stderr.flush()
+
+    def load_input(self):
+        data = sys.stdin.buffer.read()
+        self.chunks = [data[i:i + MAX_PAYLOAD] for i in range(0, len(data), MAX_PAYLOAD)]
+
+        # FIN sequence number comes right after the last data packet
+        self.fin_seq = len(self.chunks)
+        self.log(f'Loaded {len(data)} bytes into {len(self.chunks)} chunks')
+
+    def send_packet(self, pkt_type: int, seq: int, ack: int = 0, sack: int = 0, payload: bytes = b'', flags: int = 0):
+        packet = encode_packet(pkt_type, seq=seq, ack=ack, sack=sack, wnd=RECV_WINDOW, payload=payload, flags=flags)
+        self.sock.sendto(packet, (self.host, self.port))
+
+    def send_data(self, seq: int, retransmit: bool = False):
+        pkt = self.chunks[seq]
+
+        # mark the last chunk to mark the end of data
+        flags = FLAG_EOF if seq == self.fin_seq - 1 else 0
+        self.send_packet(TYPE_DATA, seq=seq, payload=pkt, flags=flags)
+
+        now = time.monotonic()
+        entry = self.sent.get(seq)
+
+        # first time sending packet
+        if entry is None:
+            self.sent[seq] = {
+                'sent_at': now,
+                'last_sent': now,
+                'acked': False,
+                'retransmitted': retransmit,
+            }
+        else:
+            # update send time if resending
+            entry['last_sent'] = now
+            entry['retransmitted'] = True
+
+        if retransmit:
+            self.log(f'Retransmit seq={seq}')
+
+    def maybe_send(self):
+        # dont send past congestion window, peer advertised window, or end of file
+        window_limit = min(self.base + math.ceil(self.cwnd), self.base + self.peer_wnd, self.fin_seq)
+
+        # fill window /w new packets
+        while self.next_seq < window_limit:
+            self.send_data(self.next_seq, retransmit=False)
+            self.next_seq += 1
+
+    def mark_acked(self, seq: int):
+        if seq in self.acked:
+            return False
+
+        self.acked.add(seq)
+        if seq in self.sent:
+            self.sent[seq]['acked'] = True
+        return True
+
+    def apply_ack(self, pkt):
+        ack = pkt['ack']
+        sack = pkt['sack']
+        any_new = False
+
+        # track receiver advertised window
+        self.peer_wnd = max(1, pkt.get('wnd', RECV_WINDOW))
+
+        # ignore impossible ack values
+        if ack > self.fin_seq + 1:
+            return
+        
+        if self.last_ack_packet == (ack, sack) and sack == 0:
+            return
+
+        # cumulative ack (everything before is acked)
+        upper = min(ack, self.fin_seq)
+        for seq in range(self.base, upper):
+            if self.mark_acked(seq):
+                any_new = True
+                entry = self.sent.get(seq)
+
+                # only use RTT from packets that were not retransmitted
+                if entry and not entry['retransmitted']:
+                    self.update_rtt(time.monotonic() - entry['sent_at'])
+
+        # SACK bitmap gives info for packets at ack..ack+31
+        for bit in range(32):
+            if sack & (1 << bit):
+                seq = ack + bit
+                if seq < self.fin_seq and self.mark_acked(seq):
+                    any_new = True
+
+        # slide base forward past anything already acked
+        while self.base in self.acked:
+            self.base += 1
+
+        # special ack if FIN was received
+        if ack == self.fin_seq + 1:
+            self.fin_acked = True
+            self.last_ack_packet = (ack, sack)
+            return
+
+        # grow cwnd if ack advances
+        if any_new or ack > self.last_ack_value:
+            if self.cwnd < self.ssthresh:
+                self.cwnd = min(MAX_CWND, self.cwnd + 1.0)
+            else:
+                self.cwnd = min(MAX_CWND, self.cwnd + 1.0 / max(self.cwnd, 1.0))
+            self.dup_ack_count = 0
+        else:
+
+            if ack == self.last_ack_value and sack != 0:
+                self.dup_ack_count += 1
+            else:
+                self.dup_ack_count = 0
+
+            if self.dup_ack_count >= 3 and ack < self.fin_seq and ack not in self.acked:
+                entry = self.sent.get(ack)
+                now = time.monotonic()
+
+                if entry is not None and now - entry['last_sent'] >= 0.5 * self.rto:
+                    self.ssthresh = max(2.0, self.cwnd / 2.0)
+                    self.cwnd = max(2.0, self.ssthresh)
+                    self.send_data(ack, retransmit=True)
+                    self.dup_ack_count = 0
+
+        self.last_ack_value = max(self.last_ack_value, ack)
+        self.last_ack_packet = (ack, sack)
+
+    def update_rtt(self, sample: float):
+        if sample <= 0:
+            return
+
+        # first RTT sample initializes estimates
+        if self.srtt is None:
+            self.srtt = sample
+            self.rttvar = sample / 2
+        else:
+            alpha = 1 / 8
+            beta = 1 / 4
+            self.rttvar = (1 - beta) * self.rttvar + beta * abs(self.srtt - sample)
+            self.srtt = (1 - alpha) * self.srtt + alpha * sample
+
+        # keep timeout reasonable
+        self.rto = min(MAX_RTO, max(MIN_RTO, self.srtt + max(0.05, 4 * self.rttvar)))
+
+    def check_timeouts(self):
+        now = time.monotonic()
+        timed_out = []
+
+        # find any packet that is unacked + expired
+        for seq in range(self.base, min(self.next_seq, self.fin_seq)):
+            if seq in self.acked:
+                continue
+
+            entry = self.sent.get(seq)
+            if entry and now - entry['last_sent'] >= self.rto:
+                timed_out.append(seq)
+
+        if timed_out:
+            self.ssthresh = max(2.0, self.cwnd / 2.0)
+            self.cwnd = 2.0
+
+            # retransmit expired packets
+            for seq in timed_out[:4]:
+                self.send_data(seq, retransmit=True)
+
+        # if empty file, just send FIN
+        if self.fin_seq == 0 and not self.fin_acked:
+            if (not self.fin_sent) or (now - self.fin_last_sent >= self.rto):
+                self.send_packet(TYPE_FIN, seq=self.fin_seq)
+                self.fin_sent = True
+                self.fin_last_sent = now
+                self.fin_retransmits += 1
+                self.log('Sent FIN')
+
+    def run(self):
+        self.load_input()
+
+        while not self.fin_acked:
+            self.maybe_send()
+
+            timeout = 0.005
+            readable, _, _ = select.select([self.sock], [], [], timeout)
+
+            if readable:
+                while True:
+                    try:
+                        data, _ = self.sock.recvfrom(65535)
+                    except BlockingIOError:
+                        break
+
+                    pkt = decode_packet(data)
+                    if pkt and pkt['type'] == TYPE_ACK:
+                        self.apply_ack(pkt)
+
+            self.check_timeouts()
+
+        self.log('Transfer complete')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='send data reliably over UDP')
+    parser.add_argument('host', type=str)
+    parser.add_argument('port', type=int)
+    args = parser.parse_args()
+    Sender(args.host, args.port).run()

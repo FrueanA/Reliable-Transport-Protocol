@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+import argparse
+import select
+import socket
+import sys
+
+from commhelper import TYPE_DATA, TYPE_FIN, decode_packet, encode_packet
+
+# max number of packets we can buffer out of order before stuff gets dropped
+BUFFER_LIMIT = 256
+
+# number of bits used in SACK bitmap
+ACK_BITMAP_BITS = 32
+
+# advertised receive window
+RECV_WINDOW = 64
+
+# marks the last data packet from the sender
+FLAG_EOF = 1
+
+class Receiver:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('0.0.0.0', 0))
+        self.sock.setblocking(False)
+
+        self.port = self.sock.getsockname()[1]
+        self.remote = None
+
+        self.expected = 0
+
+        self.buffer = {}
+
+        self.fin_received = False
+        self.fin_seq = None
+        self.eof_seq = None
+
+        self.log(f'Bound to port {self.port}')
+
+    def log(self, msg: str):
+        sys.stderr.write(msg + '\n')
+        sys.stderr.flush()
+
+    def send_ack(self):
+        # build a bitmap showing which packets we already have
+        sack = 0
+        for bit in range(ACK_BITMAP_BITS):
+            seq = self.expected + bit
+            if seq in self.buffer:
+                sack |= (1 << bit)
+
+        ack_value = self.expected
+
+        # if we already delivered the EOF packett advance one more to ack the fin
+        if self.eof_seq is not None and self.expected == self.eof_seq + 1:
+            ack_value = self.expected + 1
+
+        packet = encode_packet(2, ack=ack_value, sack=sack, wnd=RECV_WINDOW)
+        self.sock.sendto(packet, self.remote)
+
+    def deliver(self):
+        while self.expected in self.buffer:
+            payload = self.buffer.pop(self.expected)
+            sys.stdout.buffer.write(payload)
+            self.expected += 1
+
+        sys.stdout.buffer.flush()
+
+    def handle_data(self, pkt):
+        seq = pkt['seq']
+        payload = pkt['payload']
+
+        if seq < self.expected:
+            self.send_ack()
+            return
+
+        if seq >= self.expected + BUFFER_LIMIT:
+            self.send_ack()
+            return
+
+        if seq not in self.buffer:
+            self.buffer[seq] = payload
+
+            if pkt['flags'] & FLAG_EOF:
+                self.eof_seq = seq
+
+        # try to deliver things in order
+        self.deliver()
+        self.send_ack()
+
+    def handle_fin(self, pkt):
+        self.fin_received = True
+        self.fin_seq = pkt['seq']
+
+        # if all data is delivered ack the fin
+        if self.fin_seq == self.expected:
+            fin_ack = encode_packet(2, ack=self.expected + 1, sack=0, wnd=RECV_WINDOW)
+            self.sock.sendto(fin_ack, self.remote)
+        else:
+            self.send_ack()
+
+    def run(self):
+        while True:
+            readable, _, _ = select.select([self.sock], [], [], 1.0)
+
+            # if nothing arrives, keep acking
+            if not readable:
+                if self.fin_received and self.fin_seq == self.expected:
+                    fin_ack = encode_packet(2, ack=self.expected + 1, sack=0, wnd=RECV_WINDOW)
+                    self.sock.sendto(fin_ack, self.remote)
+                continue
+
+            data, addr = self.sock.recvfrom(65535)
+
+            # lock onto first sender we hear from
+            if self.remote is None:
+                self.remote = addr
+
+            # ignore other packets
+            if addr != self.remote:
+                continue
+
+            pkt = decode_packet(data)
+            if not pkt:
+                # drop bad packets
+                continue
+
+            if pkt['type'] == TYPE_DATA:
+                self.handle_data(pkt)
+            elif pkt['type'] == TYPE_FIN:
+                self.handle_fin(pkt)
+
+
+if __name__ == '__main__':
+    argparse.ArgumentParser(description='receive reliable UDP data').parse_args()
+    Receiver().run()
